@@ -27,6 +27,8 @@ type WorkoutEditScreenProps = {
   onChange: (exercises: EditableWorkoutExercise[]) => void;
   onDone: () => void | Promise<void>;
   onDiscard?: () => void;
+  /** Where Back goes. Defaults to popping the current stack; Home passes its own exit. */
+  onBack?: () => void;
 };
 
 function createExerciseId(name: string): string {
@@ -53,6 +55,7 @@ export function WorkoutEditScreen({
   onChange,
   onDone,
   onDiscard,
+  onBack,
 }: WorkoutEditScreenProps) {
   const [sheet, setSheet] = useState<EditSheet>({ kind: 'none' });
   const replaceIndex = sheet.kind === 'replace' ? sheet.index : null;
@@ -61,15 +64,20 @@ export function WorkoutEditScreen({
     setSheet({ kind: 'none' });
   }
 
+  function leave() {
+    if (onBack) onBack();
+    else router.back();
+  }
+
   function handleBack() {
     if (!unsavedChanges) {
-      router.back();
+      leave();
       return;
     }
     // Leaving used to drop the edits without saying so, which is the whole complaint.
     Alert.alert('Unsaved changes', 'Save your changes to this workout before leaving?', [
       { text: 'Keep editing', style: 'cancel' },
-      { text: 'Discard', style: 'destructive', onPress: () => (onDiscard ? onDiscard() : router.back()) },
+      { text: 'Discard', style: 'destructive', onPress: () => (onDiscard ? onDiscard() : leave()) },
       { text: 'Save', onPress: () => void onDone() },
     ]);
   }
@@ -110,6 +118,9 @@ export function WorkoutEditScreen({
     updateAt(replaceIndex, {
       ...exercises[replaceIndex],
       id: createExerciseId(option.name),
+      // The vacated lift's id and load must not follow the swap (bench -> kickback keeping 175 lb).
+      exerciseId: undefined,
+      weightLbs: undefined,
       name: option.name,
     });
     closeSheet();
@@ -142,7 +153,11 @@ export function WorkoutEditScreen({
             </Pressable>
           </View>
           <View style={styles.actions}>
-            <Pressable accessibilityRole="button" onPress={() => setSheet({ kind: 'replace', index })}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Replace ${exercise.name}`}
+              hitSlop={8}
+              onPress={() => setSheet({ kind: 'replace', index })}>
               <AppText variant="footnote" color="accent">Replace Exercise</AppText>
             </Pressable>
             <Pressable onPress={() => removeAt(index)}>
