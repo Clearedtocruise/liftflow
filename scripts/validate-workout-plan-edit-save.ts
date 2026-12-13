@@ -43,7 +43,7 @@ check(
 check('a failed save is shown rather than swallowed', editRoute.includes('setSaveError('), true);
 check(
   'the screen only navigates back once the save succeeded',
-  /markSaved\(result\.data\);\s*\n\s*router\.back\(\);/.test(editRoute),
+  /markSaved\(result\.data\);\s*\n\s*(?:router\.back|leave)\(\);/.test(editRoute),
   true,
 );
 check('a successful save rebaselines the draft', editRoute.includes('markSaved(result.data)'), true);
