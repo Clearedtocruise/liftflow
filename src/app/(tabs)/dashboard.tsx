@@ -186,8 +186,8 @@ export default function DashboardScreen() {
         onManageWorkout={() => {
           if (!todaysWorkout) return;
           router.push({
-            pathname: '/(tabs)/workout/day',
-            params: { id: todaysWorkout.id },
+            pathname: '/(tabs)/workout/edit',
+            params: { id: todaysWorkout.id, from: 'home' },
           });
         }}
         onManageDay={!ownWorkouts && hasProgram ? handleManageDay : undefined}
