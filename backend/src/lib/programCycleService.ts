@@ -25,6 +25,7 @@ import {
   normalizeCycle,
   projectedCycleDayNumber,
   reconcileCycleForDate,
+  repairStalePointer,
   CUSTOM_CYCLE_PLAN_PACK,
   type CycleDay,
   type CycleTemplateExercise,
@@ -459,6 +460,27 @@ export async function getCycleStatus(userId: string, timeZone?: string | null): 
   return { programId: program.id, cycle, activeDayNumber: cycle.currentDay, activeDay: currentCycleDay(cycle), today };
 }
 
+/** See {@link repairStalePointer}: the advance request after a finished workout can be lost. */
+async function repairPointerFromHistory(
+  db: Db,
+  userId: string,
+  programId: string,
+  cycle: ProgramCycle,
+): Promise<ProgramCycle | null> {
+  const { data } = await db
+    .from('planned_workouts')
+    .select('scheduled_date, metadata')
+    .eq('user_id', userId)
+    .eq('status', 'completed')
+    .contains('metadata', { planPack: CUSTOM_CYCLE_PLAN_PACK, programId })
+    .order('scheduled_date', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (!data) return null;
+  const meta = (data.metadata ?? {}) as { cycleDay?: number };
+  return repairStalePointer(cycle, { cycleDay: meta.cycleDay, scheduledDate: data.scheduled_date as string });
+}
+
 /**
  * Reconcile the cycle with the calendar and make sure today's active day is materialized.
  * Rest days that have elapsed advance the pointer automatically; a workout day waits for completion.
@@ -475,9 +497,10 @@ async function ensureCycleMaterializedUnlocked(userId: string, timeZone?: string
   if (!program || !cycle) return null;
 
   const today = await userToday(db, userId, timeZone);
-  const { cycle: reconciled, advanced } = reconcileCycleForDate(cycle, today);
+  const repaired = await repairPointerFromHistory(db, userId, program.id, cycle);
+  const { cycle: reconciled, advanced } = reconcileCycleForDate(repaired ?? cycle, today);
 
-  if (advanced || reconciled.anchorDate !== cycle.anchorDate) {
+  if (repaired || advanced || reconciled.anchorDate !== cycle.anchorDate) {
     await persistCycle(db, program.id, userId, reconciled);
   }
 

@@ -2,6 +2,7 @@ import { DEFAULT_UNIT_PREFERENCES } from '@/constants/units';
 import { mapAuthError } from '@/lib/authErrors';
 import { getEmailConfirmRedirectUrl, getPasswordResetRedirectUrl } from '@/lib/authRedirects';
 import { mapProfile } from '@/lib/db-mappers';
+import { deviceTimeZone, reconcileProfileTimeZone } from '@/lib/localDate';
 import { resolveDisplayName } from '@/lib/resolveDisplayName';
 import { withTimeout } from '@/lib/withTimeout';
 import { isSupabaseConfigured, supabase } from '@/supabase/client';
@@ -24,6 +25,7 @@ function stubProfileFromAuth(user: { id: string; email?: string | null; user_met
     // Optimistic: assume the common case (an existing, onboarded user) so the app can render
     // immediately. Callers must not route on this until the real profile has hydrated.
     onboardingCompleted: true,
+    timezone: deviceTimeZone(),
     createdAt: new Date().toISOString(),
   };
 }
@@ -44,7 +46,19 @@ async function fetchProfile(userId: string, email: string, metadata?: Record<str
     };
   }
 
-  const profile = mapProfile(data);
+  const mapped = mapProfile(data);
+  // The stored zone is whatever the column defaulted to ('UTC'), not where the lifter is. Use the
+  // device's zone now and correct the row so the server computes the same "today".
+  const zone = reconcileProfileTimeZone(mapped.timezone, deviceTimeZone());
+  const profile = { ...mapped, timezone: zone.timeZone ?? mapped.timezone };
+  if (zone.persist && zone.timeZone) {
+    // Supabase builders only send on `then`, so a bare `void` would never write.
+    void supabase
+      .from('profiles')
+      .update({ timezone: zone.timeZone })
+      .eq('id', userId)
+      .then(undefined, () => undefined);
+  }
   const resolved = resolveDisplayName({
     profileName: profile.displayName,
     metadata,
@@ -181,6 +195,17 @@ export const authService = {
   },
 
   stubProfileFromAuth,
+
+  /**
+   * Follow the lifter across time zones. Returns the new zone when the device has moved off the one
+   * the profile holds (after writing it back), otherwise null.
+   */
+  async syncDeviceTimeZone(userId: string, currentTimeZone?: string | null): Promise<string | null> {
+    const zone = reconcileProfileTimeZone(currentTimeZone, deviceTimeZone());
+    if (!zone.persist || !zone.timeZone) return null;
+    await supabase.from('profiles').update({ timezone: zone.timeZone }).eq('id', userId);
+    return zone.timeZone;
+  },
 
   async loadProfile(userId: string, email: string, metadata?: Record<string, unknown>): Promise<UserProfile> {
     return fetchProfile(userId, email, metadata);

@@ -594,7 +594,8 @@ trainingRouter.get('/programs/planned', async (req, res) => {
       res.status(400).json({ message: 'from and to query params are required' });
       return;
     }
-    res.json(await getPlannedWorkoutsInRangeWithRefresh(userId, from, to));
+    const timeZone = typeof req.query.timeZone === 'string' ? req.query.timeZone : null;
+    res.json(await getPlannedWorkoutsInRangeWithRefresh(userId, from, to, timeZone));
   } catch (error) {
     res.status(500).json({ message: error instanceof Error ? error.message : 'Planned workouts failed' });
   }
@@ -626,6 +627,9 @@ trainingRouter.post('/plan/adapt', async (req, res) => {
         workoutIdA?: string;
         workoutIdB?: string;
         activity?: string;
+        expectedFromDate?: string;
+        expectedDateA?: string;
+        expectedDateB?: string;
       };
     };
     if (!change?.type) {
@@ -638,7 +642,14 @@ trainingRouter.post('/plan/adapt', async (req, res) => {
         res.status(400).json({ message: 'change.workoutId and change.toDate are required for move' });
         return;
       }
-      res.json(await applyScheduleChange(userId, { type: 'move', workoutId: change.workoutId, toDate: change.toDate }));
+      res.json(
+        await applyScheduleChange(userId, {
+          type: 'move',
+          workoutId: change.workoutId,
+          toDate: change.toDate,
+          expectedFromDate: change.expectedFromDate,
+        }),
+      );
       return;
     }
 
@@ -652,6 +663,8 @@ trainingRouter.post('/plan/adapt', async (req, res) => {
           type: 'swap',
           workoutIdA: change.workoutIdA,
           workoutIdB: change.workoutIdB,
+          expectedDateA: change.expectedDateA,
+          expectedDateB: change.expectedDateB,
         }),
       );
       return;

@@ -5,6 +5,7 @@ import { localDateString } from '@/lib/localDate';
 import { syncGroceriesAfterPlanAdaptation } from '@/lib/planAdaptationClient';
 import { planDataCache } from '@/lib/planDataCache';
 import { invalidateWeekPlanPrefetch } from '@/lib/planDataPrefetch';
+import { isTransientNetworkError } from '@/lib/networkErrors';
 import { logPlanDayContext, type PlanDayMoveTarget } from '@/lib/planDayDebug';
 import {
     buildEditDayMenuContent,
@@ -96,6 +97,14 @@ function logBeforeModal(
   return weeklyPlan;
 }
 
+const CONNECTION_LOST_MESSAGE =
+  "Couldn't reach LiftFlow's server, so your plan was not changed. Check your connection and try again.";
+
+function planErrorMessage(message: string | undefined): string {
+  if (!message) return 'Something went wrong. Try again.';
+  return isTransientNetworkError(message) ? CONNECTION_LOST_MESSAGE : message;
+}
+
 async function executeAdapt(deps: PlanDayActionDeps, change: ScheduleChange) {
   // Optimistic UI first so swap/move never feels frozen while the API runs.
   const patched = dedupePlannedWorkoutsByDate(
@@ -107,6 +116,14 @@ async function executeAdapt(deps: PlanDayActionDeps, change: ScheduleChange) {
   deps.onWorkoutsUpdated?.(patched);
   invalidateWeekPlanPrefetch(deps.userId, deps.timeZone ?? undefined);
   void planDataCache.writeWorkouts(deps.userId, from, to, patched);
+
+  // The optimistic week is also written to the on-disk cache, so a change the server never applied
+  // has to be taken back from both or the screen keeps showing a swap that did not happen.
+  const rollBack = () => {
+    deps.onWorkoutsUpdated?.(deps.workouts);
+    invalidateWeekPlanPrefetch(deps.userId, deps.timeZone ?? undefined);
+    void planDataCache.writeWorkouts(deps.userId, from, to, deps.workouts);
+  };
 
   deps.onBusyChange?.(true);
   try {
@@ -136,13 +153,15 @@ async function executeAdapt(deps: PlanDayActionDeps, change: ScheduleChange) {
       void syncGroceriesAfterPlanAdaptation(deps.userId, result.data);
       deps.onComplete?.();
     } else {
-      presentAlert('Could not adjust plan', result.error);
+      rollBack();
+      presentAlert('Could not adjust plan', planErrorMessage(result.error));
       deps.onComplete?.();
     }
   } catch (error) {
+    rollBack();
     presentAlert(
       'Could not adjust plan',
-      error instanceof Error ? error.message : 'Something went wrong. Try again.',
+      planErrorMessage(error instanceof Error ? error.message : undefined),
     );
     deps.onComplete?.();
   } finally {

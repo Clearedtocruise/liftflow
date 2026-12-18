@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 
+import { useAppResume } from '@/hooks/useAppResume';
 import { useAuthDeepLink } from '@/hooks/useAuthDeepLink';
 import { startPlanPrefetch } from '@/lib/planDataPrefetch';
 import { logStartup } from '@/lib/startupLogger';
@@ -35,6 +36,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isProfileHydrated, setIsProfileHydrated] = useState(false);
 
   useAuthDeepLink();
+
+  // A lifter who flies east keeps a profile zone from home, and "today" would stay on home time.
+  useAppResume(() => {
+    if (!user || !isProfileHydrated) return;
+    void authService
+      .syncDeviceTimeZone(user.id, user.timezone)
+      .then((timezone) => {
+        if (timezone) setUser((current) => (current ? { ...current, timezone } : current));
+      })
+      .catch(() => undefined);
+  });
 
   useEffect(() => {
     let cancelled = false;

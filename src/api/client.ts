@@ -4,6 +4,7 @@
  */
 
 import { API_BASE_URL } from '@/constants/api';
+import { retryTransient } from '@/lib/networkErrors';
 
 const API_BASE = API_BASE_URL;
 
@@ -13,6 +14,12 @@ type RequestOptions = {
   token?: string;
   /** Give up and say so after this long. Without it a stalled request waits on the OS default. */
   timeoutMs?: number;
+  /**
+   * Retries after a dropped connection (never after an HTTP error). Reads default to one; writes
+   * default to none and must opt in, because repeating one the server already applied is only safe
+   * when the endpoint is idempotent.
+   */
+  retries?: number;
 };
 
 /**
@@ -66,6 +73,8 @@ export function isEntitlementError(error: unknown): boolean {
   return false;
 }
 
+const WAKE_TIMEOUT_MS = 20_000;
+
 class ApiClient {
   private baseUrl: string;
 
@@ -74,6 +83,25 @@ class ApiClient {
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const { method = 'GET', retries = method === 'GET' ? 1 : 0 } = options;
+    return retryTransient(() => this.requestOnce<T>(path, options), {
+      retries,
+      beforeRetry: () => this.wake(),
+    });
+  }
+
+  /** The host sleeps when idle; a throwaway read gets it up before the real request is repeated. */
+  private async wake(): Promise<void> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WAKE_TIMEOUT_MS);
+    try {
+      await fetch(`${this.baseUrl}/health`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async requestOnce<T>(path: string, options: RequestOptions): Promise<T> {
     const { method = 'GET', body, token, timeoutMs } = options;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -114,8 +142,8 @@ class ApiClient {
     return this.request<T>(path, { token });
   }
 
-  post<T>(path: string, body: unknown, token?: string, timeoutMs?: number) {
-    return this.request<T>(path, { method: 'POST', body, token, timeoutMs });
+  post<T>(path: string, body: unknown, token?: string, timeoutMs?: number, retries?: number) {
+    return this.request<T>(path, { method: 'POST', body, token, timeoutMs, retries });
   }
 
   put<T>(path: string, body: unknown, token?: string) {
@@ -155,6 +183,19 @@ export const apiClient = new ApiClient(API_BASE);
  * The server reads a plan inside about a minute, and a sleeping free-tier server can take that long
  * again just to wake. Beyond this the import is not coming back, and saying so beats a spinner.
  */
+/**
+ * A move or swap that carries the dates it expects to find is safe to repeat: the server recognises
+ * a plan that already matches the result as applied instead of swapping it back. Skip and the
+ * conversions are not, since a second run would find the workout already changed.
+ */
+function isRepeatSafeScheduleChange(change: import('@/types/planAdaptation').ScheduleChange): boolean {
+  if (change.type === 'move') return change.expectedFromDate != null;
+  if (change.type === 'swap') return change.expectedDateA != null && change.expectedDateB != null;
+  return false;
+}
+
+const CYCLE_REQUEST_TIMEOUT_MS = 45_000;
+const PLAN_ADAPT_TIMEOUT_MS = 30_000;
 const IMPORT_PREVIEW_TIMEOUT_MS = 120_000;
 const IMPORT_COMMIT_TIMEOUT_MS = 90_000;
 
@@ -320,7 +361,14 @@ export const api = {
   adaptScheduleChange: (
     body: { userId: string; change: import('@/types/planAdaptation').ScheduleChange },
     token?: string,
-  ) => apiClient.post<import('@/types/planAdaptation').PlanAdaptationResult>('/api/training/plan/adapt', body, token),
+  ) =>
+    apiClient.post<import('@/types/planAdaptation').PlanAdaptationResult>(
+      '/api/training/plan/adapt',
+      body,
+      token,
+      PLAN_ADAPT_TIMEOUT_MS,
+      isRepeatSafeScheduleChange(body.change) ? 1 : 0,
+    ),
 
   // Custom day-based program cycle (Basic tier)
   createProgramCycle: (
@@ -342,11 +390,25 @@ export const api = {
       token,
     }),
   ensureProgramCycle: (timeZone: string | null | undefined, token?: string) =>
-    apiClient.post<import('@/types/programCycle').CycleStatus | null>('/api/training/programs/cycle/ensure', { timeZone }, token),
+    apiClient.post<import('@/types/programCycle').CycleStatus | null>('/api/training/programs/cycle/ensure',
+      { timeZone },
+      token,
+      CYCLE_REQUEST_TIMEOUT_MS,
+      1,
+    ),
   advanceProgramCycle: (
     body: { plannedWorkoutId?: string; timeZone?: string | null },
     token?: string,
-  ) => apiClient.post<import('@/types/programCycle').CycleStatus | null>('/api/training/programs/cycle/advance', body, token),
+  ) =>
+    // Idempotent on the server (the finished row always resolves to the same next day), so a
+    // dropped connection is safe to repeat. This request is the only thing that moves the pointer.
+    apiClient.post<import('@/types/programCycle').CycleStatus | null>(
+      '/api/training/programs/cycle/advance',
+      body,
+      token,
+      CYCLE_REQUEST_TIMEOUT_MS,
+      2,
+    ),
   previousExercisePerformance: (names: string[], token?: string) =>
     apiClient.post<Record<string, import('@/types/programCycle').PreviousPerformance>>(
       '/api/training/programs/previous-performance',
