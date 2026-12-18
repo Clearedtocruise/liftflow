@@ -262,6 +262,38 @@ export function cycleDayAfterCompletion(
   return advanceCycleDay(normalizedCompleted, cycle.lengthDays);
 }
 
+/**
+ * The pointer a finished row says the program should hold, when the pointer was never moved.
+ *
+ * Moving the pointer is one client request made as the workout ends. When it is lost (the host was
+ * asleep, the connection dropped, the app was closed on the summary screen) the row is `completed`
+ * while the pointer still names the day just trained. Reconciling does not step a workout day, so
+ * every later load re-materialized the same day and the program sat on it until someone noticed.
+ *
+ * The latest finished row of the active program is the evidence: if it carries the pointer's own
+ * day, that day has been trained and the pointer is behind. A row for any other day means the
+ * pointer already moved on (or was deliberately placed elsewhere), so there is nothing to repair.
+ * Returns the repaired cycle, or `null` when the pointer is fine.
+ */
+export function repairStalePointer(
+  cycle: ProgramCycle,
+  latestCompleted: { cycleDay?: number | null; scheduledDate?: string | null } | null,
+): ProgramCycle | null {
+  if (!latestCompleted) return null;
+  const { cycleDay, scheduledDate } = latestCompleted;
+  if (typeof cycleDay !== 'number' || !Number.isFinite(cycleDay) || !scheduledDate) return null;
+
+  // A one-day cycle has nowhere to move to, so there is no pointer to be behind.
+  if (cycle.lengthDays <= 1) return null;
+  const current = normalizeCurrentDay(cycle.currentDay, cycle.lengthDays);
+  if (normalizeCurrentDay(cycleDay, cycle.lengthDays) !== current) return null;
+
+  const next = advanceCycleDay(current, cycle.lengthDays);
+  const anchorDate = new Date(`${scheduledDate}T12:00:00.000Z`);
+  anchorDate.setUTCDate(anchorDate.getUTCDate() + 1);
+  return { ...cycle, currentDay: next, anchorDate: anchorDate.toISOString().slice(0, 10) };
+}
+
 /** Apply a template edit while preserving the live pointer. Future workouts only; history untouched. */
 export function applyCycleTemplateEdit(
   cycle: ProgramCycle,

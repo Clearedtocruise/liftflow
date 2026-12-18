@@ -2,6 +2,7 @@ import { useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { Alert } from 'react-native';
 
+import { useAppResume } from '@/hooks/useAppResume';
 import { useAuth } from '@/hooks/useAuth';
 import { useLocalCalendarDay } from '@/hooks/useLocalCalendarDay';
 import { useTabataModePreference } from '@/hooks/useTabataModePreference';
@@ -99,7 +100,7 @@ export function useTodayDashboard(): TodayDashboardState {
   const [starting, setStarting] = useState(false);
   const [generating, setGenerating] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async (silent: boolean) => {
     if (!user) {
       setWeekWorkouts([]);
       setTodaysWorkout(null);
@@ -110,7 +111,7 @@ export function useTodayDashboard(): TodayDashboardState {
       return;
     }
 
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const { from, to } = getWeekRange(new Date(), user.timezone);
       const [result, nextResult, todaysRowsResult] = await Promise.all([
@@ -119,6 +120,8 @@ export function useTodayDashboard(): TodayDashboardState {
         trainingService.getPlannedWorkoutsForDate(user.id, today),
       ]);
       if (!result.success) {
+        // A background reload that fails keeps what is already on screen.
+        if (silent) return;
         // A failed fetch used to render identically to a rest day, telling the user they had
         // nothing scheduled when the request simply never came back.
         setError(true);
@@ -161,6 +164,14 @@ export function useTodayDashboard(): TodayDashboardState {
       setLoading(false);
     }
   }, [user, today]);
+
+  const refresh = useCallback(() => load(false), [load]);
+
+  // The screen stays focused while the app sits in the background, so a plan advanced in the
+  // meantime (a finished workout's next day, a swap from another device) was never reloaded.
+  useAppResume(() => {
+    void load(true);
+  });
 
   useFocusEffect(
     useCallback(() => {

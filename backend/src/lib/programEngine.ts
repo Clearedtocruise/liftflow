@@ -865,7 +865,12 @@ export function weekPlansNeedExerciseRefresh(
   });
 }
 
-export async function getPlannedWorkoutsInRangeWithRefresh(userId: string, from: string, to: string) {
+export async function getPlannedWorkoutsInRangeWithRefresh(
+  userId: string,
+  from: string,
+  to: string,
+  timeZone?: string | null,
+) {
   // Never force-regenerate on a read path. Thin exercise counts used to trigger
   // regenerateActiveProgram here, which cancelled the IDs the Workout tab was
   // displaying — every day tap then showed "Workout not found".
@@ -874,11 +879,11 @@ export async function getPlannedWorkoutsInRangeWithRefresh(userId: string, from:
   // days, so without a top-up here the program visibly ran out once the window elapsed. This is
   // safe where a full regenerate is not, because materialization now leaves a day alone when the
   // row already matches the cycle — no row is cancelled and no id changes.
-  await ensureCustomCycleWindow(userId);
+  await ensureCustomCycleWindow(userId, timeZone);
   return getPlannedWorkoutsInRange(userId, from, to);
 }
 
-async function ensureCustomCycleWindow(userId: string): Promise<void> {
+async function ensureCustomCycleWindow(userId: string, timeZone?: string | null): Promise<void> {
   try {
     const db = requireAdmin();
     const { data: program } = await db
@@ -891,7 +896,7 @@ async function ensureCustomCycleWindow(userId: string): Promise<void> {
     if (meta.planPack !== CUSTOM_CYCLE_PLAN_PACK) return;
 
     const { ensureCycleMaterialized } = await import('./programCycleService.js');
-    await ensureCycleMaterialized(userId);
+    await ensureCycleMaterialized(userId, timeZone);
   } catch (error) {
     // Topping up the window is best effort — never fail the week the user is trying to read.
     console.warn('[program] custom cycle top-up failed', error instanceof Error ? error.message : error);

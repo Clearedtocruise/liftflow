@@ -3,6 +3,7 @@ import * as Device from 'expo-device';
 import { Platform } from 'react-native';
 
 import { localDateString } from '@/lib/localDate';
+import { anyEndedOnLocalDate } from '@/lib/reminderCompletion';
 import { fail, fromError, ok } from '@/lib/serviceResult';
 import { supabase } from '@/supabase/client';
 import type { ServiceResult } from '@/types/common';
@@ -86,29 +87,46 @@ function nextReminderDate(hour: number, minute: number, skipToday: boolean): Dat
   return next;
 }
 
-export async function hasCompletedWorkoutOnLocalDate(userId: string, date = localDateString()): Promise<boolean> {
+/**
+ * Whether today's workout is already done: true or false when the database answered, null when it
+ * did not. A failed read used to count as "not done", which armed the reminder for a day that was
+ * already trained.
+ */
+export async function hasCompletedWorkoutOnLocalDate(
+  userId: string,
+  date?: string,
+  timeZone?: string | null,
+): Promise<boolean | null> {
   try {
-    // Look back ~36h of completions and compare in local calendar time
-    // so timezone edges don't miss or double-count "today".
+    const today = date ?? localDateString(new Date(), timeZone);
+    // Look back ~36h of completions and compare in the lifter's calendar so timezone edges don't
+    // miss or double-count "today".
     const since = new Date();
     since.setDate(since.getDate() - 1);
 
-    const { data, error } = await supabase
-      .from('workout_sessions')
-      .select('id, ended_at')
-      .eq('user_id', userId)
-      .eq('status', 'completed')
-      .gte('ended_at', since.toISOString())
-      .order('ended_at', { ascending: false })
-      .limit(10);
+    const [sessions, planned] = await Promise.all([
+      supabase
+        .from('workout_sessions')
+        .select('id, ended_at')
+        .eq('user_id', userId)
+        .eq('status', 'completed')
+        .gte('ended_at', since.toISOString())
+        .order('ended_at', { ascending: false })
+        .limit(10),
+      supabase
+        .from('planned_workouts')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('status', 'completed')
+        .eq('scheduled_date', today)
+        .limit(1),
+    ]);
 
-    if (error) return false;
-    return (data ?? []).some((row) => {
-      if (!row.ended_at) return false;
-      return localDateString(new Date(row.ended_at)) === date;
-    });
+    if (sessions.error || planned.error) return null;
+    if ((planned.data ?? []).length > 0) return true;
+    return anyEndedOnLocalDate((sessions.data ?? []).map((row) => row.ended_at as string | null), today, timeZone);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -186,7 +204,7 @@ export const notificationService = {
   async scheduleWorkoutReminder(
     hour: number,
     minute: number,
-    options?: { skipToday?: boolean; userId?: string },
+    options?: { skipToday?: boolean; userId?: string; timeZone?: string | null },
   ): Promise<ServiceResult<string>> {
     try {
       const ready = await initializeNotificationsSafely();
@@ -195,7 +213,14 @@ export const notificationService = {
 
       let skipToday = options?.skipToday ?? false;
       if (!skipToday && options?.userId) {
-        skipToday = await hasCompletedWorkoutOnLocalDate(options.userId);
+        const done = await hasCompletedWorkoutOnLocalDate(options.userId, undefined, options.timeZone);
+        // Could not tell. Rewriting the reminder on a guess is how a trained day got nagged, so a
+        // reminder already scheduled is left as it is.
+        if (done === null) {
+          const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+          if (scheduled.some(isWorkoutReminder)) return ok(WORKOUT_REMINDER_ID);
+        }
+        skipToday = done === true;
       }
 
       await this.cancelWorkoutReminders();

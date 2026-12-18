@@ -16,6 +16,55 @@ export function resolveTimeZone(profileTimeZone?: string | null): string {
   return deviceTimeZone();
 }
 
+export function isValidTimeZone(zone: string | null | undefined): zone is string {
+  const trimmed = zone?.trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const UTC_ALIASES = new Set(['utc', 'etc/utc', 'gmt', 'etc/gmt', 'z', 'zulu']);
+
+function isUtcZone(zone: string): boolean {
+  return UTC_ALIASES.has(zone.trim().toLowerCase());
+}
+
+export type TimeZoneReconciliation = {
+  /** The zone every "today" calculation should use. */
+  timeZone: string | undefined;
+  /** True when the stored profile zone is wrong and should be written back. */
+  persist: boolean;
+};
+
+/**
+ * Decide which zone is the lifter's own.
+ *
+ * `profiles.timezone` defaults to 'UTC' in the database and nothing in the app ever wrote the
+ * device's zone into it, so every profile carried 'UTC'. `resolveTimeZone` prefers the profile over
+ * the device, which made "today" the UTC date for everyone: in the US it rolled to tomorrow at
+ * 4-7 p.m., so the evening showed the next day's workout (or yesterday's "complete" card) and the
+ * morning still showed the day already trained. The device's zone is what the lifter's wall clock
+ * follows, so it wins whenever it is a real zone. A device that reports UTC itself (simulators,
+ * some locked-down setups) is no evidence of anything, so it only wins over a missing profile zone.
+ */
+export function reconcileProfileTimeZone(
+  profileTimeZone: string | null | undefined,
+  deviceZone: string | null | undefined,
+): TimeZoneReconciliation {
+  const profile = isValidTimeZone(profileTimeZone) ? profileTimeZone.trim() : null;
+  const device = isValidTimeZone(deviceZone) ? deviceZone.trim() : null;
+
+  if (!device) return { timeZone: profile ?? undefined, persist: false };
+  if (!profile) return { timeZone: device, persist: true };
+  if (profile === device) return { timeZone: profile, persist: false };
+  if (isUtcZone(device)) return { timeZone: profile, persist: false };
+  return { timeZone: device, persist: true };
+}
+
 /** YYYY-MM-DD in the given IANA timezone (defaults to device). */
 export function localDateString(date = new Date(), timeZone?: string | null): string {
   const tz = resolveTimeZone(timeZone);
