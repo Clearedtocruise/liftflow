@@ -23,6 +23,27 @@ import type {
 } from '@/types';
 import type { CycleProgramInput, PreviousPerformance } from '@/types/programCycle';
 
+/** Attach the dates the change's workouts hold now so the server can recognise a repeated request. */
+async function stampExpectedDates(
+  userId: string,
+  change: import('@/types/planAdaptation').ScheduleChange,
+): Promise<import('@/types/planAdaptation').ScheduleChange> {
+  try {
+    const { withExpectedDates, workoutIdsForChange } = await import('@/lib/scheduleChangeExpectation');
+    const { data } = await supabase
+      .from('planned_workouts')
+      .select('id, scheduled_date')
+      .eq('user_id', userId)
+      .in('id', workoutIdsForChange(change));
+    return withExpectedDates(
+      change,
+      (data ?? []).map((row) => ({ id: row.id as string, scheduledDate: row.scheduled_date as string })),
+    );
+  } catch {
+    return change;
+  }
+}
+
 /** The plan pack on the user's active program, or null when they have none. */
 async function activeProgramPlanPack(userId: string): Promise<string | null> {
   const { data } = await supabase
@@ -337,7 +358,9 @@ export const trainingService: ITrainingService = {
       const token = await getAccessToken();
       const remote = await withTimeout(
         apiClient.get<PlannedRow[]>(
-          `/api/training/programs/planned?userId=${userId}&from=${from}&to=${to}`,
+          `/api/training/programs/planned?userId=${userId}&from=${from}&to=${to}${
+            timeZone ? `&timeZone=${encodeURIComponent(timeZone)}` : ''
+          }`,
           token,
         ),
         6_000,
@@ -350,8 +373,16 @@ export const trainingService: ITrainingService = {
 
     const apiData =
       apiResult.status === 'fulfilled' && apiResult.value.success ? apiResult.value.data : null;
-    const sbData =
+    let sbData =
       sbResult.status === 'fulfilled' && sbResult.value.success ? sbResult.value.data : null;
+
+    // The API read tops up the cycle window before it answers, and the direct read was started at
+    // the same moment, so on the first open of a day it usually came back first with yesterday's
+    // projection. Once the server has finished, read the table again to see what it wrote.
+    if (apiData) {
+      const fresh = await fromSupabase().catch(() => null);
+      if (fresh?.success) sbData = fresh.data;
+    }
 
     // Prefer Supabase on device — reads land immediately after plan adaptations.
     if (sbData) return ok(sbData);
@@ -645,7 +676,8 @@ export const trainingService: ITrainingService = {
   async adaptScheduleChange(userId: string, change: import('@/types/planAdaptation').ScheduleChange) {
     try {
       const token = await getAccessToken();
-      const result = await api.adaptScheduleChange({ userId, change }, token);
+      const stamped = await stampExpectedDates(userId, change);
+      const result = await api.adaptScheduleChange({ userId, change: stamped }, token);
       return ok(result);
     } catch (e) {
       return fromError(e);

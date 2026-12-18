@@ -1,17 +1,21 @@
 import { syncNutritionForDates, type DayNutritionSync } from './nutritionDaySync.js';
 import { getProgramDashboard, reschedulePlannedWorkout } from './programEngine.js';
+import { moveAlreadyApplied, swapAlreadyApplied } from './scheduleChangeIdempotency.js';
 import { requireAdmin } from './supabase.js';
 
 export type ScheduleChangeMove = {
   type: 'move';
   workoutId: string;
   toDate: string;
+  expectedFromDate?: string;
 };
 
 export type ScheduleChangeSwap = {
   type: 'swap';
   workoutIdA: string;
   workoutIdB: string;
+  expectedDateA?: string;
+  expectedDateB?: string;
 };
 
 export type ScheduleChangeSkip = {
@@ -419,35 +423,45 @@ async function cancelOtherPlannedOnDate(userId: string, date: string, keepIds: s
 
 async function applyMove(userId: string, change: ScheduleChangeMove): Promise<PlanAdaptationResult> {
   const workout = await loadWorkout(change.workoutId);
-  const fromDate = workout.scheduled_date;
   const toDate = change.toDate;
+  const alreadyApplied = moveAlreadyApplied({
+    currentDate: workout.scheduled_date,
+    toDate,
+    expectedFromDate: change.expectedFromDate,
+  });
+  // A repeat of a move that went through: the workout already sits on the target day.
+  const fromDate = alreadyApplied ? (change.expectedFromDate as string) : workout.scheduled_date;
 
   if (fromDate === toDate) {
     throw new Error('Workout is already scheduled on that date');
   }
-  assertMovableWorkout(workout.status, 'moved');
+  if (!alreadyApplied) assertMovableWorkout(workout.status, 'moved');
 
   let swappedWith: string | undefined;
-  const destWorkout = await loadWorkoutOnDate(userId, toDate, workout.id);
-  if (destWorkout) {
-    assertMovableWorkout(destWorkout.status, 'moved');
-    swappedWith = destWorkout.name;
-    await reschedulePlannedWorkout(destWorkout.id, fromDate);
-    await clearActiveWorkoutState(destWorkout.id, destWorkout.status);
-  }
+  if (!alreadyApplied) {
+    const destWorkout = await loadWorkoutOnDate(userId, toDate, workout.id);
+    if (destWorkout) {
+      assertMovableWorkout(destWorkout.status, 'moved');
+      swappedWith = destWorkout.name;
+      await reschedulePlannedWorkout(destWorkout.id, fromDate);
+      await clearActiveWorkoutState(destWorkout.id, destWorkout.status);
+    }
 
-  await reschedulePlannedWorkout(workout.id, toDate);
-  await clearActiveWorkoutState(workout.id, workout.status);
-  await cancelOtherPlannedOnDate(userId, fromDate, destWorkout ? [destWorkout.id] : []);
-  await cancelOtherPlannedOnDate(userId, toDate, [workout.id]);
+    await reschedulePlannedWorkout(workout.id, toDate);
+    await clearActiveWorkoutState(workout.id, workout.status);
+    await cancelOtherPlannedOnDate(userId, fromDate, destWorkout ? [destWorkout.id] : []);
+    await cancelOtherPlannedOnDate(userId, toDate, [workout.id]);
+  }
 
   const affectedDates = [...new Set([fromDate, toDate])];
   // Nutrition/macros sync in background — awaiting it froze day swaps for many seconds.
   const nutritionByDate: Record<string, DayNutritionSync> = {};
   const coach = buildMoveCoachMessages(workout.name, fromDate, toDate, nutritionByDate, swappedWith);
-  await persistPlanAdjustment(userId, coach, affectedDates);
-  void syncNutritionForDates(userId, affectedDates);
-  void getProgramDashboard(userId);
+  if (!alreadyApplied) {
+    await persistPlanAdjustment(userId, coach, affectedDates);
+    void syncNutritionForDates(userId, affectedDates);
+    void getProgramDashboard(userId);
+  }
 
   return {
     changeId: crypto.randomUUID(),
@@ -472,18 +486,30 @@ async function applySwap(userId: string, change: ScheduleChangeSwap): Promise<Pl
   if (workoutA.id === workoutB.id) {
     throw new Error('Choose two different workouts to swap');
   }
-  assertMovableWorkout(workoutA.status, 'swapped');
-  assertMovableWorkout(workoutB.status, 'swapped');
 
-  const dateA = workoutA.scheduled_date;
-  const dateB = workoutB.scheduled_date;
+  // A repeat of a swap that went through: the two days already hold each other's workout.
+  const alreadyApplied = swapAlreadyApplied({
+    currentDateA: workoutA.scheduled_date,
+    currentDateB: workoutB.scheduled_date,
+    expectedDateA: change.expectedDateA,
+    expectedDateB: change.expectedDateB,
+  });
+  if (!alreadyApplied) {
+    assertMovableWorkout(workoutA.status, 'swapped');
+    assertMovableWorkout(workoutB.status, 'swapped');
+  }
 
-  await reschedulePlannedWorkout(workoutA.id, dateB);
-  await reschedulePlannedWorkout(workoutB.id, dateA);
-  await clearActiveWorkoutState(workoutA.id, workoutA.status);
-  await clearActiveWorkoutState(workoutB.id, workoutB.status);
-  await cancelOtherPlannedOnDate(userId, dateA, [workoutB.id]);
-  await cancelOtherPlannedOnDate(userId, dateB, [workoutA.id]);
+  const dateA = alreadyApplied ? (change.expectedDateA as string) : workoutA.scheduled_date;
+  const dateB = alreadyApplied ? (change.expectedDateB as string) : workoutB.scheduled_date;
+
+  if (!alreadyApplied) {
+    await reschedulePlannedWorkout(workoutA.id, dateB);
+    await reschedulePlannedWorkout(workoutB.id, dateA);
+    await clearActiveWorkoutState(workoutA.id, workoutA.status);
+    await clearActiveWorkoutState(workoutB.id, workoutB.status);
+    await cancelOtherPlannedOnDate(userId, dateA, [workoutB.id]);
+    await cancelOtherPlannedOnDate(userId, dateB, [workoutA.id]);
+  }
 
   const affectedDates = [...new Set([dateA, dateB])];
   const nutritionByDate: Record<string, DayNutritionSync> = {};
@@ -494,9 +520,11 @@ async function applySwap(userId: string, change: ScheduleChangeSwap): Promise<Pl
     nutritionByDate,
   );
 
-  await persistPlanAdjustment(userId, coach, affectedDates);
-  void syncNutritionForDates(userId, affectedDates);
-  void getProgramDashboard(userId);
+  if (!alreadyApplied) {
+    await persistPlanAdjustment(userId, coach, affectedDates);
+    void syncNutritionForDates(userId, affectedDates);
+    void getProgramDashboard(userId);
+  }
 
   return {
     changeId: crypto.randomUUID(),

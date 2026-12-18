@@ -44,12 +44,17 @@ export type ScheduleChangeMove = {
   type: 'move';
   workoutId: string;
   toDate: string;
+  /** Where the workout was when the change was made; lets the server recognise a repeat. */
+  expectedFromDate?: string;
 };
 
 export type ScheduleChangeSwap = {
   type: 'swap';
   workoutIdA: string;
   workoutIdB: string;
+  /** The dates the two workouts held when the change was made; lets the server recognise a repeat. */
+  expectedDateA?: string;
+  expectedDateB?: string;
 };
 
 export type ScheduleChangeSkip = {

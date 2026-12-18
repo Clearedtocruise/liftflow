@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { PRO_FEATURE_LABELS, type BasicFeatureId, type ProFeatureId } from '@/constants/subscription';
+import { useAppResume } from '@/hooks/useAppResume';
 import { useAuth } from '@/hooks/useAuth';
 import { hasPremiumAccessOverride, isBetaTesterUser, isFounderUser } from '@/lib/accessOverride';
 import { hasBasicFeature, hasProFeature, isBasicSubscription, isTrialingSubscription } from '@/lib/entitlements';
@@ -105,7 +106,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       const { notificationService } = await import('@/services/notificationService');
       await notificationService.initializeNotificationsSafely();
       notificationService
-        .scheduleWorkoutReminder(18, 0, { userId: user.id })
+        .scheduleWorkoutReminder(18, 0, { userId: user.id, timeZone: user.timezone })
         .catch(() => undefined);
 
       const config = await subscriptionService.configurePurchases(user.id);
@@ -125,6 +126,17 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       removeListener?.();
     };
   }, [user, refresh]);
+
+  // The reminder is decided once, when it is armed. Coming back to the app after a day rollover or
+  // a workout finished elsewhere is when that decision goes stale, so it is made again.
+  useAppResume(() => {
+    if (!user) return;
+    void import('@/services/notificationService')
+      .then(({ notificationService }) =>
+        notificationService.scheduleWorkoutReminder(18, 0, { userId: user.id, timeZone: user.timezone }),
+      )
+      .catch(() => undefined);
+  });
 
   const premiumOverride = hasPremiumAccessOverride(user);
   const isFounder = isFounderUser(user?.email);
